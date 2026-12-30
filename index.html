@@ -86,6 +86,12 @@ document.documentElement.dataset.chatBg=(_tp.chatBgDefaultV2&&["normal","pale","
   .field textarea{min-height:84px;resize:vertical;}
   .field input:focus,.field textarea:focus{border-color:var(--accent);}
   .field .hint{font-size:13px;color:var(--muted);margin:6px 4px 0;}
+  .field .hint.status-ok{color:var(--accent-dark);font-weight:650;}
+  .field .hint.status-error{color:var(--danger);font-weight:650;}
+  .field input[aria-invalid="true"]{border-color:var(--danger);}
+  .field input[type="number"]{-moz-appearance:textfield;appearance:textfield;}
+  .field input[type="number"]::-webkit-outer-spin-button,
+  .field input[type="number"]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0;}
   .btn-primary{width:100%;background:var(--accent);color:var(--on-accent);font-weight:700;font-size:17px;
     border-radius:20px;padding:15px;min-height:56px;}
   .btn-primary:active{background:var(--accent-pressed);}
@@ -2247,17 +2253,52 @@ function loadProfileAndStart(user){
   renderLoading("Cargando tu cuenta…");
   db.collection("saysage_users").doc(user.uid).get().then(function(snap){
     if (!snap.exists){
-      /* Cuenta creada pero perfil sin terminar: pedir nombre y @usuario */
+      /* Cuenta creada pero perfil sin terminar: «Danos tu Información» */
       renderFinishProfile(user);
       return;
     }
-    state.profile = snap.data();
-    state.profile.uid = user.uid;
-    state.usersCache[user.uid] = state.profile;
-    state.socialName = null; state.socialUsername = null;
-    startRealtime();
-    renderMain();
-    setPresence(true);
+    var profile = snap.data();
+    profile.uid = user.uid;
+    var start = function(){
+      state.profile = profile;
+      state.usersCache[user.uid] = state.profile;
+      state.socialName = null; state.socialUsername = null;
+      state.socialAge = null; state.pendingAge = null;
+      startRealtime();
+      renderMain();
+      setPresence(true);
+    };
+    if (!isGoogleUser(user)){
+      /* Si una versión anterior dejó la edad marcada en la info, se
+         migra al documento privado y se limpia la info, sin frenar
+         la entrada. */
+      if (hasLegacyAgeMarker(profile)) migrateLegacyAge(user, profile).catch(function(){});
+      start();
+      return;
+    }
+    /* Quien ya entró con Google y tiene perfil entra directo, salvo
+       que le falte la edad guardada: en ese caso pasa una vez por
+       «Danos tu Información» a ingresarla y ya no se le pide otra vez. */
+    fetchPrivateAge(user.uid).then(function(age){
+      if (age){
+        if (hasLegacyAgeMarker(profile))
+          scrubLegacyAgeMarker(user, profile).then(start).catch(start);
+        else start();
+        return;
+      }
+      if (legacyAgeFromBio(profile)){
+        migrateLegacyAge(user, profile).then(start).catch(start);
+        return;
+      }
+      renderFinishProfile(user, profile);
+    }).catch(function(err){
+      /* Sin permiso para leer el documento privado (reglas de
+         saysage_private sin publicar) no se puede comprobar la edad:
+         se pide en «Danos tu Información» y el aviso explica el fallo. */
+      if (legacyAgeFromBio(profile)){ start(); return; }
+      renderFinishProfile(user, profile);
+      toast(firebaseErrorEs("comprobar tu edad guardada", err));
+    });
   }).catch(function(err){
     renderAuth();
     toast(firebaseErrorEs("cargar tu perfil", err));
@@ -2280,8 +2321,9 @@ document.addEventListener("visibilitychange", function(){
    dryve-ab8aa): GoogleAuthProvider y OAuthProvider("apple.com")
    con ventana emergente, y redirección en la misma pestaña si el
    navegador bloquea la ventana. Quien ya tiene perfil entra
-   directo; quien entra por primera vez pasa por «Casi listo» a
-   elegir su nombre y su @usuario, igual que una cuenta sin
+   directo; quien entra por primera vez pasa por «Danos tu
+   Información» a revisar su nombre, elegir su @usuario e ingresar
+   su edad (obligatoria), igual que una cuenta sin
    terminar. Para que funcione, en la consola de Firebase
    (Authentication, Sign-in method) tienen que estar activados
    Google y Apple; Apple además pide su Services ID y su clave
@@ -2298,6 +2340,11 @@ function socialAuthHtml(){
   return '<button type="button" class="btn-social btn-social-google" data-social-provider="google.com">' +
       googleLogoSvg() + "<span>Continuar con Google</span></button>" +
     '<div class="auth-divider" aria-hidden="true"><span>o</span></div>';
+}
+function isGoogleUser(user){
+  return !!user && ((user.providerData) || []).some(function(d){
+    return d && d.providerId === "google.com";
+  });
 }
 function socialProviderName(providerId){
   return providerId === "apple.com" ? "Apple" : providerId === "google.com" ? "Google" : "Apple o Google";
@@ -2373,8 +2420,10 @@ function handleSocialAuth(providerId){
   /* Si venía escribiendo su nombre o su @usuario en crear cuenta,
      se conserva para el paso de terminar el perfil. */
   var typedName = val("f-name"), typedUser = cleanUsername(val("f-user"));
+  var typedAge = val("f-age");
   if (typedName) state.socialName = typedName;
   if (typedUser) state.socialUsername = typedUser;
+  if (typedAge) state.socialAge = typedAge;
   state.socialBusy = true;
   var buttons = app.querySelectorAll("[data-social-provider]");
   var submit = document.getElementById("auth-submit");
@@ -2398,7 +2447,7 @@ function handleSocialAuth(providerId){
   auth.signInWithPopup(provider).then(function(){
     state.socialBusy = false;
     /* onAuthStateChanged se encarga: con perfil entra directo y
-       sin perfil pide nombre y @usuario en «Casi listo». */
+       sin perfil pide nombre, @usuario y edad en «Danos tu Información». */
   }).catch(function(err){
     var code = (err && err.code) || "";
     if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment"){
@@ -2418,6 +2467,111 @@ function handleSocialAuth(providerId){
   });
 }
 
+/* ---------------- Edad obligatoria ----------------
+   La edad se pide al crear la cuenta normal y en «Danos tu
+   Información» tras entrar con Google; sin una edad válida no se
+   puede continuar en ninguno de los dos caminos. Se guarda con la
+   cuenta en un documento privado saysage_private/{uid}, que solo su
+   dueño puede leer o escribir según las reglas de Firestore: nunca
+   en saysage_users ni en la info (bio), porque los perfiles se
+   pueden buscar y leer entre usuarios y la edad, que puede ser de
+   un menor, no debe quedar expuesta. Las reglas necesitan el bloque
+   match /saysage_private/{uid} de solo-dueño publicado; sin él,
+   Firebase rechaza guardar o leer la edad y la app lo avisa.
+   cleanBioText / legacyAgeFromBio solo existen para migrar y
+   limpiar una marca de edad que una versión anterior pudo dejar en
+   la info: al entrar, esa edad pasa al documento privado y la info
+   queda limpia. */
+function parseAgeInput(raw){
+  var text = String(raw || "").trim();
+  if (!text) return { age: null, error: "Ingresa tu edad para continuar." };
+  if (!/^\d{1,3}$/.test(text))
+    return { age: null, error: "Ingresa una edad válida: solo números, de 1 a 120 años." };
+  var age = parseInt(text, 10);
+  if (age < 1 || age > 120)
+    return { age: null, error: "Ingresa una edad válida: solo números, de 1 a 120 años." };
+  return { age: age, error: "" };
+}
+function validAgeNumber(age){
+  return (typeof age === "number" && isFinite(age) &&
+    Math.floor(age) === age && age >= 1 && age <= 120) ? age : null;
+}
+function privateAgeRef(uid){ return db.collection("saysage_private").doc(uid); }
+function privateAgeFields(uid, age, existingPrivate){
+  return {
+    uid: uid, age: age,
+    createdAt: (existingPrivate && existingPrivate.createdAt) ? existingPrivate.createdAt : nowTs(),
+    updatedAt: nowTs()
+  };
+}
+function fetchPrivateAge(uid){
+  return privateAgeRef(uid).get().then(function(snap){
+    return snap.exists ? validAgeNumber(snap.data().age) : null;
+  });
+}
+function savePrivateAge(uid, age){
+  return db.runTransaction(function(tx){
+    var ref = privateAgeRef(uid);
+    return tx.get(ref).then(function(snap){
+      tx.set(ref, privateAgeFields(uid, age, snap.exists ? snap.data() : null));
+    });
+  });
+}
+function hasLegacyAgeMarker(profile){
+  return !!profile && /\u2063edad:\d{1,3}\u2063/.test(String(profile.bio || ""));
+}
+function legacyAgeFromBio(profile){
+  if (!profile) return null;
+  var m = String(profile.bio || "").match(/\u2063edad:(\d{1,3})\u2063/);
+  return m ? validAgeNumber(parseInt(m[1], 10)) : null;
+}
+function cleanBioText(bio){
+  return String(bio || "").replace(/\n?\u2063edad:\d{1,3}\u2063/g, "").trim();
+}
+function scrubLegacyAgeMarker(user, profile){
+  var clean = cleanBioText(profile.bio);
+  return db.collection("saysage_users").doc(user.uid)
+    .update({ bio: clean, updatedAt: nowTs() })
+    .then(function(){ profile.bio = clean; });
+}
+function migrateLegacyAge(user, profile){
+  var age = legacyAgeFromBio(profile);
+  if (!age) return Promise.resolve();
+  return savePrivateAge(user.uid, age).then(function(){
+    return scrubLegacyAgeMarker(user, profile);
+  });
+}
+function ageFieldHtml(prefill, statusText){
+  return '<div class="field"><label for="f-age">Tu edad (obligatoria)</label>' +
+    '<input id="f-age" type="number" inputmode="numeric" min="1" max="120" step="1" required ' +
+      'placeholder="Tu edad en años" value="' + esc(prefill || "") + '" />' +
+    '<div class="hint" id="f-age-status" role="status" aria-live="polite">' + esc(statusText) + "</div></div>";
+}
+/* Pinta el estado del campo de edad (f-age / f-age-status) y
+   devuelve el resultado de parseAgeInput. Sin tocar el campo se
+   muestra el texto de ayuda; al escribir algo inválido o intentar
+   continuar, el error en español. */
+function paintAgeStatus(touched, defaultText){
+  var input = document.getElementById("f-age");
+  var status = document.getElementById("f-age-status");
+  var result = parseAgeInput(input ? input.value : "");
+  if (status){
+    if (result.age){
+      status.textContent = "Edad válida.";
+      status.className = "hint status-ok";
+    } else if (touched || (input && input.value.trim())){
+      status.textContent = result.error;
+      status.className = "hint status-error";
+    } else {
+      status.textContent = defaultText;
+      status.className = "hint";
+    }
+  }
+  if (input) input.setAttribute("aria-invalid",
+    (!result.age && (touched || input.value.trim())) ? "true" : "false");
+  return result;
+}
+
 /* ---------------- Auth UI ---------------- */
 function renderAuth(){
   var mode = state.authMode;
@@ -2430,6 +2584,7 @@ function renderAuth(){
     form = socialAuthHtml() +
       '<div class="field"><label for="f-name">Tu nombre</label><input id="f-name" autocomplete="name" maxlength="50" placeholder="Cómo te verán los demás" /></div>' +
       '<div class="field"><label for="f-user">@usuario</label><input id="f-user" autocomplete="username" maxlength="24" placeholder="ejemplo: emir" /><div class="hint">Solo minúsculas, números, puntos y guiones bajos. De 3 a 24 caracteres y único para ti. Si no vinculas correo, entrarás con este usuario; si vinculas uno, entrarás con tu correo.</div></div>' +
+      ageFieldHtml("", "Sin tu edad no puedes crear tu cuenta.") +
       avatarPresetPickerHtml(
         state.registerAvatar ? (state.registerAvatar.presetId || "") : DEFAULT_AVATAR_PRESET.id,
         !!(state.registerAvatar && state.registerAvatar.dataUrl)) +
@@ -2497,16 +2652,35 @@ function renderAuth(){
   app.querySelectorAll("input").forEach(function(inp){
     inp.addEventListener("keydown", function(e){ if (e.key === "Enter") handleAuthSubmit(); });
   });
+  if (mode === "register"){
+    /* Sin edad válida no se puede crear la cuenta: el botón queda
+       bloqueado y el campo dice por qué. handleAuthSubmit vuelve a
+       validar por si se intenta con Enter. */
+    var ageInput = document.getElementById("f-age");
+    var ageTouched = false;
+    var refreshAgeGate = function(){
+      var result = paintAgeStatus(ageTouched, "Sin tu edad no puedes crear tu cuenta.");
+      submit.disabled = !result.age;
+    };
+    if (ageInput){
+      ageInput.addEventListener("input", function(){ ageTouched = true; refreshAgeGate(); });
+      ageInput.addEventListener("blur", function(){ ageTouched = true; refreshAgeGate(); });
+    }
+    refreshAgeGate();
+  }
   var bind = function(id, m){ var el = document.getElementById(id); if (el) el.addEventListener("click", function(){ state.authMode = m; renderAuth(); }); };
   bind("to-login", "login"); bind("to-register", "register"); bind("to-reset", "reset");
   var toggleNoEmail = document.getElementById("toggle-no-email");
   if (toggleNoEmail) toggleNoEmail.addEventListener("click", function(){
     /* Conserva lo ya escrito al mostrar u ocultar el campo de correo */
-    var keep = { name: val("f-name"), user: val("f-user"), pass: val("f-pass"), email: val("f-email") };
+    var keep = { name: val("f-name"), user: val("f-user"), age: val("f-age"), pass: val("f-pass"), email: val("f-email") };
     state.registerNoEmail = !state.registerNoEmail;
     renderAuth();
     var setVal = function(id, v){ var el = document.getElementById(id); if (el && v) el.value = v; };
-    setVal("f-name", keep.name); setVal("f-user", keep.user); setVal("f-pass", keep.pass); setVal("f-email", keep.email);
+    setVal("f-name", keep.name); setVal("f-user", keep.user); setVal("f-age", keep.age);
+    setVal("f-pass", keep.pass); setVal("f-email", keep.email);
+    var restoredAge = document.getElementById("f-age");
+    if (restoredAge && keep.age) restoredAge.dispatchEvent(new Event("input", { bubbles: true }));
   });
   var switchLoginKind = function(withUsername){
     var keepId = val("f-login"), keepPass = val("f-pass");
@@ -2604,6 +2778,15 @@ function handleAuthSubmit(){
     toast("No se pudo crear tu cuenta: el @usuario debe tener de 3 a 24 caracteres, solo minúsculas, números, puntos y guiones bajos.");
     return;
   }
+  var ageResult = paintAgeStatus(true, "Sin tu edad no puedes crear tu cuenta.");
+  if (!ageResult.age){
+    toast("No se pudo crear tu cuenta: " + ageResult.error);
+    var ageEl = document.getElementById("f-age");
+    if (ageEl) ageEl.focus();
+    return;
+  }
+  var age = ageResult.age;
+  state.pendingAge = age;
   if (pass.length < 6){
     toast("No se pudo crear tu cuenta: la contraseña es muy corta, usa al menos 6 caracteres.");
     return;
@@ -2634,7 +2817,7 @@ function handleAuthSubmit(){
     return auth.createUserWithEmailAndPassword(registerEmail, pass);
   }).then(function(cred){
     return resolveChosenAvatar(state.registerAvatar).then(function(avatar){
-      return claimProfile(cred.user.uid, name, username, avatar);
+      return claimProfile(cred.user.uid, name, username, avatar, age);
     });
   }).then(function(){
     toast("¡Cuenta creada! Bienvenido a Greetings, " + name + ".");
@@ -2668,19 +2851,58 @@ function resolveChosenAvatar(choice){
     return Promise.resolve(choice.dataUrl.length <= AVATAR_LIMIT ? choice.dataUrl : null);
   return presetDataUrl(presetById(choice && choice.presetId)).catch(function(){ return null; });
 }
-function claimProfile(uid, name, username, avatar){
+function claimProfile(uid, name, username, avatar, age){
   var profile = {
     uid: uid, username: username, displayName: name, bio: "",
     avatar: (avatar && avatar.length <= AVATAR_LIMIT) ? avatar : null,
     privacyLastSeen: true, privacyReadReceipts: true, online: true,
     lastSeenAt: nowTs(), createdAt: nowTs(), updatedAt: nowTs()
   };
+  /* La edad va en el documento privado de la misma cuenta, en la
+     misma transacción: o se crea todo (usuario, perfil y edad) o
+     no se crea nada. */
   return db.runTransaction(function(tx){
     var uRef = db.collection("saysage_usernames").doc(username);
+    var pRef = privateAgeRef(uid);
     return tx.get(uRef).then(function(snap){
       if (snap.exists && snap.data().uid !== uid) throw { code: "username-taken" };
+      return tx.get(pRef);
+    }).then(function(pSnap){
       tx.set(uRef, { uid: uid, username: username, createdAt: nowTs() });
       tx.set(db.collection("saysage_users").doc(uid), profile);
+      tx.set(pRef, privateAgeFields(uid, age, pSnap.exists ? pSnap.data() : null));
+    });
+  });
+}
+/* Perfil ya creado al que solo le falta la edad (Google): se
+   actualizan nombre, @usuario y edad sin tocar foto ni privacidad.
+   Si cambia el @usuario se reclama el nuevo en la misma transacción;
+   el anterior queda reservado a esta misma cuenta. */
+function saveExistingProfileInfo(user, existing, name, username, age){
+  var fields = {
+    displayName: name, username: username,
+    bio: cleanBioText(existing.bio),
+    updatedAt: nowTs()
+  };
+  var profileRef = db.collection("saysage_users").doc(user.uid);
+  var pRef = privateAgeRef(user.uid);
+  return db.runTransaction(function(tx){
+    var reads = tx.get(pRef);
+    if (username !== existing.username){
+      var uRef = db.collection("saysage_usernames").doc(username);
+      reads = reads.then(function(pSnap){
+        return tx.get(uRef).then(function(snap){
+          if (snap.exists && snap.data().uid !== user.uid) throw { code: "username-taken" };
+          return pSnap;
+        });
+      });
+    }
+    return reads.then(function(pSnap){
+      if (username !== existing.username)
+        tx.set(db.collection("saysage_usernames").doc(username),
+          { uid: user.uid, username: username, createdAt: nowTs() });
+      tx.update(profileRef, fields);
+      tx.set(pRef, privateAgeFields(user.uid, age, pSnap.exists ? pSnap.data() : null));
     });
   });
 }
@@ -2708,63 +2930,226 @@ function suggestedUsernameFor(user){
   }
   return tidy(user && user.displayName);
 }
-function renderFinishProfile(user){
+/* «Danos tu Información»: página completa tras Continuar con
+   Google (y para cualquier cuenta con perfil sin terminar). El
+   nombre viene de la cuenta de Google y se puede cambiar, el
+   @usuario es personalizado con validación en vivo de formato y
+   disponibilidad, y la edad es obligatoria: el botón Continuar
+   queda bloqueado hasta que nombre, @usuario libre y edad válida
+   estén listos. Con existingProfile es un usuario de Google que ya
+   tenía perfil pero sin edad: se le pide una sola vez y su foto no
+   se toca. */
+function renderFinishProfile(user, existingProfile){
+  var existing = existingProfile || null;
   var chosenAvatar = state.registerAvatar || { presetId: DEFAULT_AVATAR_PRESET.id };
   var providerIds = ((user && user.providerData) || []).map(function(d){ return d && d.providerId; });
   var socialId = providerIds.indexOf("apple.com") >= 0 ? "apple.com"
     : providerIds.indexOf("google.com") >= 0 ? "google.com" : null;
-  var prefillName = state.socialName || (user && user.displayName) || "";
-  var prefillUser = suggestedUsernameFor(user);
-  var subText = socialId
-    ? "Entraste con " + socialProviderName(socialId) + ". Solo falta tu nombre y tu @usuario para terminar de crear tu perfil; la próxima vez entras directo con " + socialProviderName(socialId) + "."
-    : "Tu cuenta existe, pero falta tu nombre y tu @usuario para terminar de crear tu perfil.";
+  var isGoogle = socialId === "google.com";
+  var prefillName = existing ? (existing.displayName || "")
+    : isGoogle ? ((user && user.displayName) || state.socialName || "")
+    : (state.socialName || (user && user.displayName) || "");
+  var prefillUser = existing ? (existing.username || "") : suggestedUsernameFor(user);
+  var prefillAge = "";
+  if (existing && legacyAgeFromBio(existing)) prefillAge = String(legacyAgeFromBio(existing));
+  else if (state.socialAge) prefillAge = state.socialAge;
+  else if (state.pendingAge) prefillAge = String(state.pendingAge);
+  var subText = existing
+    ? "Ya entraste con Google, pero en tu perfil falta tu edad. Revisa tu nombre y tu @usuario, ingresa tu edad y continúa; no te lo pediremos otra vez."
+    : isGoogle
+    ? "Entraste con Google. Revisa el nombre que salió de tu cuenta, elige tu @usuario personalizado y dinos tu edad para continuar. La próxima vez entras directo con Google."
+    : socialId
+    ? "Entraste con " + socialProviderName(socialId) + ". Revisa tu nombre, elige tu @usuario personalizado y dinos tu edad para continuar. La próxima vez entras directo con " + socialProviderName(socialId) + "."
+    : "Solo falta tu nombre, tu @usuario y tu edad para terminar de crear tu perfil.";
   app.innerHTML =
     '<div class="auth"><div class="auth-inner">' +
       '<div style="text-align:center">' + brandLogoHtml(60) + "</div>" +
-      '<h1 style="font-size:28px;margin-top:14px">Casi listo</h1>' +
+      '<h1 style="font-size:28px;margin-top:14px">Danos tu Información</h1>' +
       '<p class="sub">' + esc(subText) + "</p>" +
       '<div class="card">' +
-        '<div class="field"><label for="f-name">Tu nombre</label><input id="f-name" maxlength="50" placeholder="Cómo te verán los demás" value="' + esc(prefillName) + '" /></div>' +
-        '<div class="field"><label for="f-user">@usuario</label><input id="f-user" maxlength="24" placeholder="ejemplo: emir" value="' + esc(prefillUser) + '" /><div class="hint">Solo minúsculas, números, puntos y guiones bajos. De 3 a 24 caracteres.' + (prefillUser ? " Te dejamos una sugerencia; puedes cambiarla." : "") + "</div></div>" +
-        avatarPresetPickerHtml(chosenAvatar.presetId || "", !!chosenAvatar.dataUrl) +
-        '<button class="btn-primary" id="finish-submit">Terminar mi perfil</button>' +
+        '<div class="field"><label for="f-name">Tu nombre</label><input id="f-name" maxlength="50" placeholder="Cómo te verán los demás" value="' + esc(prefillName) + '" />' +
+          '<div class="hint" id="f-name-status" role="status" aria-live="polite"></div></div>' +
+        '<div class="field"><label for="f-user">@usuario</label><input id="f-user" maxlength="24" placeholder="ejemplo: emir" value="' + esc(prefillUser) + '" />' +
+          '<div class="hint">Elige tu nombre de usuario personalizado: solo minúsculas, números, puntos y guiones bajos. De 3 a 24 caracteres.' + (prefillUser && !existing ? " Te dejamos una sugerencia; puedes cambiarla." : "") + "</div>" +
+          '<div class="hint" id="f-user-status" role="status" aria-live="polite"></div></div>' +
+        ageFieldHtml(prefillAge, "Ingresa tu edad para continuar.") +
+        (existing ? "" : avatarPresetPickerHtml(chosenAvatar.presetId || "", !!chosenAvatar.dataUrl)) +
+        '<button class="btn-primary" id="finish-submit">Continuar</button>' +
         '<div class="auth-switch"><button id="finish-logout">Cerrar sesión</button></div>' +
       "</div></div></div>";
-  bindAvatarPresetPicker(app, function(preset){
-    chosenAvatar = { presetId: preset.id };
-    state.registerAvatar = chosenAvatar;
-    setPresetUploadLabel(app, false);
-  }, function(){
-    pickImage(function(dataUrl){
-      chosenAvatar = { dataUrl: dataUrl };
+  if (!existing){
+    bindAvatarPresetPicker(app, function(preset){
+      chosenAvatar = { presetId: preset.id };
       state.registerAvatar = chosenAvatar;
-      clearPresetSelection(app);
-      setPresetUploadLabel(app, true);
-      toast("Foto lista para tu perfil.");
-    }, AVATAR_LIMIT, "foto de perfil");
-  });
-  document.getElementById("finish-submit").addEventListener("click", function(){
+      setPresetUploadLabel(app, false);
+    }, function(){
+      pickImage(function(dataUrl){
+        chosenAvatar = { dataUrl: dataUrl };
+        state.registerAvatar = chosenAvatar;
+        clearPresetSelection(app);
+        setPresetUploadLabel(app, true);
+        toast("Foto lista para tu perfil.");
+      }, AVATAR_LIMIT, "foto de perfil");
+    });
+  }
+  var nameInput = document.getElementById("f-name");
+  var nameStatus = document.getElementById("f-name-status");
+  var userInput = document.getElementById("f-user");
+  var userStatus = document.getElementById("f-user-status");
+  var ageInput = document.getElementById("f-age");
+  var submitBtn = document.getElementById("finish-submit");
+  var ageTouched = !!prefillAge;
+  var usernameState = "idle"; /* idle | checking | available | own | taken | invalid | unknown */
+  var usernameSeq = 0;
+  var usernameTimer = null;
+  var saving = false;
+  function paintName(){
+    var ok = !!nameInput.value.trim();
+    nameStatus.textContent = ok
+      ? (isGoogle && !existing
+          ? "Este nombre salió de tu cuenta de Google; puedes cambiarlo."
+          : "Así te verán los demás en Greetings.")
+      : "Escribe tu nombre para continuar.";
+    nameStatus.className = "hint" + (ok ? "" : " status-error");
+    nameInput.setAttribute("aria-invalid", ok ? "false" : "true");
+    return ok;
+  }
+  function paintUserStatus(text, kind){
+    userStatus.textContent = text;
+    userStatus.className = "hint" + (kind ? " status-" + kind : "");
+    userInput.setAttribute("aria-invalid", kind === "error" ? "true" : "false");
+  }
+  function updateSubmit(){
+    var nameOk = paintName();
+    var ageResult = paintAgeStatus(ageTouched, "Ingresa tu edad para continuar.");
+    var userOk = usernameState === "available" || usernameState === "own" || usernameState === "unknown";
+    submitBtn.disabled = saving || !nameOk || !ageResult.age || !userOk;
+    return { nameOk: nameOk, age: ageResult.age, ageError: ageResult.error, userOk: userOk };
+  }
+  /* Validación en vivo del @usuario: formato al instante y
+     disponibilidad contra saysage_usernames con una pequeña espera
+     para no consultar en cada tecla. Si la consulta falla (sin red
+     o reglas), no se bloquea para siempre: se comprueba al guardar
+     en la transacción de claimProfile / saveExistingProfileInfo. */
+  function refreshUsername(){
+    var username = cleanUsername(userInput.value);
+    var seq = ++usernameSeq;
+    clearTimeout(usernameTimer);
+    if (!username){
+      usernameState = "invalid";
+      paintUserStatus("Elige tu @usuario personalizado para continuar.", "error");
+      updateSubmit();
+      return;
+    }
+    if (!validUsername(username)){
+      usernameState = "invalid";
+      paintUserStatus("El @usuario debe tener de 3 a 24 caracteres, solo minúsculas, números, puntos y guiones bajos.", "error");
+      updateSubmit();
+      return;
+    }
+    if (existing && username === existing.username){
+      usernameState = "own";
+      paintUserStatus("Este es tu @usuario actual.", "ok");
+      updateSubmit();
+      return;
+    }
+    usernameState = "checking";
+    paintUserStatus("Comprobando si @" + username + " está libre…", "");
+    updateSubmit();
+    usernameTimer = setTimeout(function(){
+      db.collection("saysage_usernames").doc(username).get().then(function(snap){
+        if (seq !== usernameSeq) return;
+        if (snap.exists && snap.data().uid !== user.uid){
+          usernameState = "taken";
+          paintUserStatus("El @usuario @" + username + " ya lo tiene otra persona. Elige otro.", "error");
+        } else {
+          usernameState = "available";
+          paintUserStatus("El @usuario @" + username + " está libre.", "ok");
+        }
+        updateSubmit();
+      }).catch(function(){
+        if (seq !== usernameSeq) return;
+        usernameState = "unknown";
+        paintUserStatus("No pudimos comprobar si @" + username + " está libre; lo comprobamos al continuar.", "");
+        updateSubmit();
+      });
+    }, 350);
+  }
+  nameInput.addEventListener("input", updateSubmit);
+  userInput.addEventListener("input", refreshUsername);
+  ageInput.addEventListener("input", function(){ ageTouched = true; updateSubmit(); });
+  ageInput.addEventListener("blur", function(){ ageTouched = true; updateSubmit(); });
+  function attemptFinish(){
+    if (saving) return;
+    ageTouched = true;
+    var gate = updateSubmit();
     var name = val("f-name"), username = cleanUsername(val("f-user"));
-    if (!name){ toast("No se pudo terminar tu perfil: escribe tu nombre."); return; }
-    if (!validUsername(username)){ toast("No se pudo terminar tu perfil: revisa el @usuario (3 a 24 caracteres, minúsculas, números, puntos y guiones bajos)."); return; }
-    /* Cuenta sin correo vinculado: el correo interno sigue al @usuario
-       elegido, para que pueda entrar con ese usuario y su contraseña. */
-    var alignInternal = (isInternalEmail(user.email) && internalEmailFor(username) !== user.email)
-      ? user.updateEmail(internalEmailFor(username))
-      : Promise.resolve();
-    alignInternal.then(function(){
-      return resolveChosenAvatar(chosenAvatar);
-    }).then(function(avatar){
-      return claimProfile(user.uid, name, username, avatar);
-    }).then(function(){
+    if (!gate.nameOk){
+      toast("No puedes continuar: escribe tu nombre.");
+      nameInput.focus();
+      return;
+    }
+    if (!gate.age){
+      toast("No puedes continuar sin tu edad: " + gate.ageError);
+      ageInput.focus();
+      return;
+    }
+    if (!validUsername(username)){
+      toast("No puedes continuar: revisa el @usuario (3 a 24 caracteres, minúsculas, números, puntos y guiones bajos).");
+      userInput.focus();
+      return;
+    }
+    if (usernameState === "taken"){
+      toast("No puedes continuar: el @usuario @" + username + " ya lo tiene otra persona. Elige otro.");
+      userInput.focus();
+      return;
+    }
+    if (usernameState === "checking"){
+      toast("Espera un momento: estamos comprobando si tu @usuario está libre.");
+      return;
+    }
+    saving = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Guardando…";
+    var savePromise;
+    if (existing){
+      savePromise = saveExistingProfileInfo(user, existing, name, username, gate.age);
+    } else {
+      /* Cuenta sin correo vinculado: el correo interno sigue al @usuario
+         elegido, para que pueda entrar con ese usuario y su contraseña. */
+      var alignInternal = (isInternalEmail(user.email) && internalEmailFor(username) !== user.email)
+        ? user.updateEmail(internalEmailFor(username))
+        : Promise.resolve();
+      savePromise = alignInternal.then(function(){
+        return resolveChosenAvatar(chosenAvatar);
+      }).then(function(avatar){
+        return claimProfile(user.uid, name, username, avatar, gate.age);
+      });
+    }
+    savePromise.then(function(){
       state.socialName = null; state.socialUsername = null;
+      state.socialAge = null; state.pendingAge = null;
       loadProfileAndStart(user);
     }).catch(function(err){
-      if (err && err.code === "username-taken") toast("No se pudo terminar tu perfil: el @usuario @" + username + " ya lo tiene otra persona.");
-      else toast(firebaseErrorEs("terminar tu perfil", err));
+      saving = false;
+      submitBtn.textContent = "Continuar";
+      if (err && err.code === "username-taken"){
+        usernameState = "taken";
+        paintUserStatus("El @usuario @" + username + " ya lo tiene otra persona. Elige otro.", "error");
+        toast("No se pudo continuar: el @usuario @" + username + " ya lo tiene otra persona.");
+      } else {
+        toast(firebaseErrorEs(existing ? "guardar tu información" : "terminar tu perfil", err));
+      }
+      updateSubmit();
     });
+  }
+  submitBtn.addEventListener("click", attemptFinish);
+  [nameInput, userInput, ageInput].forEach(function(inp){
+    inp.addEventListener("keydown", function(e){ if (e.key === "Enter") attemptFinish(); });
   });
   document.getElementById("finish-logout").addEventListener("click", function(){ auth.signOut(); });
+  refreshUsername();
+  updateSubmit();
 }
 
 /* ---------------- Tiempo real ---------------- */
@@ -3085,7 +3470,7 @@ function openAppMenu(){
       "</div>" +
       '<button class="app-menu-head drawer-item-in" id="am-profile">' + avatarHtml(p, "lg") +
         '<span class="row-main"><span class="row-name">' + esc(p.displayName || "Mi perfil") + "</span>" +
-        '<span class="row-sub">@' + esc(p.username || "") + (p.bio ? " · " + esc(p.bio) : "") + "</span></span>" +
+        '<span class="row-sub">@' + esc(p.username || "") + (cleanBioText(p.bio) ? " · " + esc(cleanBioText(p.bio)) : "") + "</span></span>" +
         icon("chevR", "chev") + "</button>" +
       item("am-settings", "gear", "Configuración", "Tema, privacidad, chats y más") +
       item("am-archived", "archive", "Archivadas",
@@ -3771,7 +4156,7 @@ function wirePeopleSearch(sheet, rowHtml, onBind, emptyMsg){
 function personRow(p, extra){
   return '<button class="row" data-person="' + p.uid + '">' + avatarHtml(p, "", p.online && p.privacyLastSeen !== false) +
     '<span class="row-main"><span class="row-name">' + esc(p.displayName) + "</span>" +
-    '<span class="row-sub">@' + esc(p.username) + (p.bio ? " · " + esc(p.bio) : "") + "</span></span>" + (extra || "") + "</button>";
+    '<span class="row-sub">@' + esc(p.username) + (cleanBioText(p.bio) ? " · " + esc(cleanBioText(p.bio)) : "") + "</span></span>" + (extra || "") + "</button>";
 }
 
 function openNewChatMenu(){
@@ -4055,7 +4440,7 @@ function openChatInfo(){
       '<div style="display:flex;justify-content:center">' + avatarHtml(p, "lg", p.online && p.privacyLastSeen !== false) + "</div>" +
       '<h2 style="margin:14px 0 2px">' + esc(p.displayName) + "</h2>" +
       '<div style="color:var(--muted)">@' + esc(p.username || "") + "</div>" +
-      (p.bio ? '<p style="margin:12px 0 0;line-height:1.5">' + esc(p.bio) + "</p>" : "") +
+      (cleanBioText(p.bio) ? '<p style="margin:12px 0 0;line-height:1.5">' + esc(cleanBioText(p.bio)) + "</p>" : "") +
       "</div>" +
       '<button class="menu-item" id="info-voice">' + icon("phone") + "<span>Llamada de voz</span></button>" +
       '<button class="menu-item" id="info-video">' + icon("video") + "<span>Videollamada</span></button>";
@@ -5509,7 +5894,7 @@ function openSettings(){
     '<div class="scroll" style="padding-bottom:40px">' +
       '<button class="set-card" id="set-profile">' + avatarHtml(p, "lg") +
         '<span class="row-main"><span class="row-name" style="font-size:20px">' + esc(p.displayName) + "</span>" +
-        '<span class="row-sub">@' + esc(p.username) + (p.bio ? " · " + esc(p.bio) : "") + "</span></span>" +
+        '<span class="row-sub">@' + esc(p.username) + (cleanBioText(p.bio) ? " · " + esc(cleanBioText(p.bio)) : "") + "</span></span>" +
         '<span class="edit-pencil">' + icon("pencil") + "</span></button>" +
       '<div class="set-group"><div class="g-label">Dispositivos</div>' +
         '<button class="set-item" id="set-devices">' + icon("laptop") +
@@ -5641,7 +6026,7 @@ function refreshSettingsProfile(overlay){
   if (card){
     card.innerHTML = avatarHtml(state.profile, "lg") +
       '<span class="row-main"><span class="row-name" style="font-size:20px">' + esc(state.profile.displayName) + "</span>" +
-      '<span class="row-sub">@' + esc(state.profile.username) + (state.profile.bio ? " · " + esc(state.profile.bio) : "") + "</span></span>" +
+      '<span class="row-sub">@' + esc(state.profile.username) + (cleanBioText(state.profile.bio) ? " · " + esc(cleanBioText(state.profile.bio)) : "") + "</span></span>" +
       '<span class="edit-pencil">' + icon("pencil") + "</span>";
   }
 }
@@ -5695,13 +6080,14 @@ function openEditProfile(settingsOverlay){
   var p = state.profile;
   var newAvatar = p.avatar || null;
   var avatarTouched = false;
+  /* La info se muestra limpia: una marca de edad heredada nunca se ve */
   var sheet = openSheet(
     "<h2>Editar perfil</h2>" +
     '<button class="avatar-edit" id="ep-avatar" aria-label="Cambiar foto de perfil">' +
       '<span id="ep-avatar-inner">' + avatarHtml(p) + '</span><span class="cam">' + icon("camera") + "</span></button>" +
     avatarPresetPickerHtml(p.avatar ? "" : fallbackAvatarPreset(p).id, false) +
     '<div class="field"><label for="ep-name">Nombre</label><input id="ep-name" maxlength="50" value="' + esc(p.displayName) + '" /></div>' +
-    '<div class="field"><label for="ep-bio">Info</label><textarea id="ep-bio" maxlength="160" placeholder="Cuéntale algo a quien te busque…">' + esc(p.bio || "") + "</textarea>" +
+    '<div class="field"><label for="ep-bio">Info</label><textarea id="ep-bio" maxlength="160" placeholder="Cuéntale algo a quien te busque…">' + esc(cleanBioText(p.bio)) + "</textarea>" +
     '<div class="hint">@' + esc(p.username) + " es tu usuario y no cambia.</div></div>" +
     '<button class="btn-primary" id="ep-save">Guardar cambios</button>'
   );
