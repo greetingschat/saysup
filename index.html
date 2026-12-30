@@ -1567,6 +1567,33 @@ document.documentElement.dataset.chatBg=(_tp.chatBgDefaultV2&&["normal","pale","
     border:2px solid var(--screen);display:none;align-items:center;justify-content:center;}
   .bg-check svg{width:12px;height:12px;}
   .bg-option.on .bg-check{display:flex;}
+
+  /* Entrar con Apple o con Google: arriba de la tarjeta en crear
+     cuenta e iniciar sesión, para verse sin bajar. Apple va negro
+     con la manzana blanca y Google blanco con su G de colores, como
+     piden ambas marcas; todo color plano, sin degradados. */
+  .btn-social{width:100%;display:flex;align-items:center;justify-content:center;gap:12px;
+    min-height:56px;border-radius:20px;padding:13px 18px;font-size:16.5px;font-weight:700;
+    margin-bottom:12px;box-shadow:0 6px 16px rgba(6,48,79,.14);}
+  .btn-social svg{flex:none;display:block;}
+  .btn-social:active{transform:scale(.99);}
+  .btn-social:disabled{opacity:.55;cursor:default;transform:none;}
+  .btn-social:focus-visible{outline:3px solid var(--accent);outline-offset:2px;}
+  .btn-social-apple{background:#000000;color:#FFFFFF;border:1.5px solid #000000;}
+  .btn-social-apple:active{background:#232326;}
+  .btn-social-apple svg{width:19px;height:23px;}
+  :root[data-theme="dark"] .btn-social-apple{border-color:#454B63;}
+  .btn-social-google{background:#FFFFFF;color:#1F1F1F;border:1.5px solid #B9D2E8;}
+  .btn-social-google:active{background:#EDF4FC;}
+  .btn-social-google svg{width:24px;height:24px;}
+  .auth-divider{display:flex;align-items:center;gap:12px;margin:6px 2px 18px;
+    color:var(--muted);font-size:14px;font-weight:700;}
+  .auth-divider::before,.auth-divider::after{content:"";flex:1;height:2px;border-radius:2px;
+    background:var(--pale2);}
+  @media (max-height:760px){
+    .btn-social{min-height:50px;padding:10px 16px;margin-bottom:10px;font-size:16px;}
+    .auth-divider{margin:2px 2px 14px;}
+  }
 </style>
 </head>
 <body>
@@ -2120,6 +2147,13 @@ function firebaseErrorEs(op, err){
     "auth/too-many-requests": "demasiados intentos seguidos. Espera un momento y vuelve a intentar.",
     "auth/network-request-failed": "no hay conexión a internet en este momento.",
     "auth/requires-recent-login": "por seguridad, cierra sesión, entra de nuevo y repite la acción.",
+    "auth/popup-closed-by-user": "cerraste la ventana antes de terminar. Toca el botón otra vez cuando quieras entrar.",
+    "auth/cancelled-popup-request": "ya había una ventana de acceso abierta. Termina en esa ventana o ciérrala y vuelve a tocar el botón.",
+    "auth/popup-blocked": "tu navegador bloqueó la ventana de acceso.",
+    "auth/operation-not-allowed": "ese método de acceso todavía no está activado en Firebase (proyecto dryve-ab8aa). Actívalo en Authentication, Sign-in method, y vuelve a intentarlo.",
+    "auth/unauthorized-domain": "este dominio todavía no está autorizado en Firebase. Agrégalo en Authentication, Settings, Authorized domains, y vuelve a intentarlo.",
+    "auth/account-exists-with-different-credential": "ya hay una cuenta con ese correo creada con otro método de acceso. Entra con el método que usaste la primera vez.",
+    "auth/credential-already-in-use": "esa cuenta de Apple o Google ya está vinculada a otra cuenta de Greetings.",
     "permission-denied": "Firebase rechazó el guardado por permisos. Revisa que las reglas de Firestore estén publicadas.",
     "unavailable": "no hay conexión con Firebase en este momento.",
     "resource-exhausted": "se alcanzó el límite gratuito de Firebase por hoy.",
@@ -2165,6 +2199,7 @@ function boot(){
   try {
     firebase.initializeApp(FIREBASE_CONFIG);
     auth = firebase.auth();
+    auth.languageCode = "es";
     db = firebase.firestore();
     firebaseReady = true;
   } catch(e){
@@ -2173,6 +2208,23 @@ function boot(){
     return;
   }
   renderLoading("Abriendo Greetings…");
+  /* Si el acceso con Apple/Google tuvo que ir por redirección
+     (ventana emergente bloqueada), aquí se recoge el resultado:
+     si salió bien, onAuthStateChanged abre la cuenta o pide el
+     @usuario; si salió mal, se avisa en español. Solo se avisa
+     cuando esta pestaña venía de una redirección, para no mostrar
+     errores ajenos en una apertura normal. */
+  var redirectProvider = null;
+  try {
+    redirectProvider = sessionStorage.getItem("greetings-social-redirect");
+    if (redirectProvider) sessionStorage.removeItem("greetings-social-redirect");
+  } catch(e){}
+  auth.getRedirectResult().then(function(){
+    /* Sin resultado también es normal: apertura sin redirección. */
+  }).catch(function(err){
+    if (!redirectProvider && !(err && err.code === "auth/account-exists-with-different-credential")) return;
+    showSocialAuthError(redirectProvider || providerIdFromError(err), err);
+  });
   auth.onAuthStateChanged(function(user){
     teardownListeners();
     state.user = user;
@@ -2206,6 +2258,7 @@ function loadProfileAndStart(user){
     state.profile = snap.data();
     state.profile.uid = user.uid;
     state.usersCache[user.uid] = state.profile;
+    state.socialName = null; state.socialUsername = null;
     startRealtime();
     renderMain();
     setPresence(true);
@@ -2225,6 +2278,157 @@ document.addEventListener("visibilitychange", function(){
   if (state.user && state.profile) setPresence(document.visibilityState === "visible");
 });
 
+/* ---------------- Entrar con Apple / Google ----------------
+   Botones en crear cuenta e iniciar sesión, con el logo real de
+   cada marca en SVG. Por dentro es Firebase Auth (proyecto
+   dryve-ab8aa): GoogleAuthProvider y OAuthProvider("apple.com")
+   con ventana emergente, y redirección en la misma pestaña si el
+   navegador bloquea la ventana. Quien ya tiene perfil entra
+   directo; quien entra por primera vez pasa por «Casi listo» a
+   elegir su nombre y su @usuario, igual que una cuenta sin
+   terminar. Para que funcione, en la consola de Firebase
+   (Authentication, Sign-in method) tienen que estar activados
+   Google y Apple; Apple además pide su Services ID y su clave
+   de Apple Developer. Si no están activados, el aviso lo dice. */
+function appleLogoSvg(){
+  return '<svg viewBox="0 0 384 512" fill="currentColor" aria-hidden="true">' +
+    '<path d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/>' +
+    "</svg>";
+}
+function googleLogoSvg(){
+  return '<svg viewBox="0 0 48 48" aria-hidden="true">' +
+    '<path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/>' +
+    '<path fill="#FF3D00" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/>' +
+    '<path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/>' +
+    '<path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303a12.04 12.04 0 0 1-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/>' +
+    "</svg>";
+}
+function socialAuthHtml(){
+  return '<button type="button" class="btn-social btn-social-apple" data-social-provider="apple.com">' +
+      appleLogoSvg() + "<span>Continuar con Apple</span></button>" +
+    '<button type="button" class="btn-social btn-social-google" data-social-provider="google.com">' +
+      googleLogoSvg() + "<span>Continuar con Google</span></button>" +
+    '<div class="auth-divider" aria-hidden="true"><span>o</span></div>';
+}
+function socialProviderName(providerId){
+  return providerId === "apple.com" ? "Apple" : providerId === "google.com" ? "Google" : "Apple o Google";
+}
+function providerIdFromError(err){
+  if (err && err.credential && err.credential.providerId) return err.credential.providerId;
+  if (err && err.customData && err.customData.providerId) return err.customData.providerId;
+  return null;
+}
+function makeSocialProvider(providerId){
+  var provider;
+  if (providerId === "apple.com"){
+    provider = new firebase.auth.OAuthProvider("apple.com");
+    provider.addScope("email");
+    provider.addScope("name");
+    provider.setCustomParameters({ locale: "es" });
+  } else {
+    provider = new firebase.auth.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+  }
+  return provider;
+}
+function showSocialAuthError(providerId, err){
+  var name = socialProviderName(providerId);
+  var code = (err && err.code) || "";
+  if (code === "auth/operation-not-allowed"){
+    toast("Continuar con " + name + " todavía no está activado en Firebase (proyecto dryve-ab8aa). " +
+      "Actívalo en Authentication, Sign-in method, " + name +
+      (providerId === "apple.com"
+        ? ", con su Services ID y su clave de Apple Developer, y vuelve a intentarlo."
+        : ", y vuelve a intentarlo."));
+    return;
+  }
+  if (code === "auth/unauthorized-domain"){
+    var host = "";
+    try { host = location.hostname || ""; } catch(e){}
+    toast("No se pudo entrar con " + name + ": el dominio " + (host || "de esta página") +
+      " todavía no está autorizado en Firebase. Agrégalo en Authentication, Settings, Authorized domains, y vuelve a intentarlo.");
+    return;
+  }
+  if (code === "auth/account-exists-with-different-credential"){
+    var email = (err && (err.email || (err.customData && err.customData.email))) || "";
+    var base = "Ya hay una cuenta de Greetings con ese correo, pero se creó con otro método de acceso. ";
+    if (email && auth && auth.fetchSignInMethodsForEmail){
+      auth.fetchSignInMethodsForEmail(email).then(function(methods){
+        var names = (methods || []).map(function(m){
+          return m === "password" ? "tu correo y tu contraseña"
+            : m === "google.com" ? "Google"
+            : m === "apple.com" ? "Apple" : m;
+        });
+        toast(base + (names.length
+          ? "Entra con " + names.join(" o con ") + " y quedas dentro de tu cuenta de siempre."
+          : "Entra con el método que usaste la primera vez y quedas dentro de tu cuenta de siempre."));
+      }).catch(function(){
+        toast(base + "Entra con el método que usaste la primera vez y quedas dentro de tu cuenta de siempre.");
+      });
+    } else {
+      toast(base + "Entra con el método que usaste la primera vez y quedas dentro de tu cuenta de siempre.");
+    }
+    return;
+  }
+  if (code === "auth/internal-error" && providerId === "apple.com"){
+    toast("No se pudo entrar con Apple: Firebase rechazó el acceso. Revisa en la consola de Firebase " +
+      "(Authentication, Sign-in method, Apple) que el Services ID y la clave de Apple Developer estén bien puestos.");
+    return;
+  }
+  toast(firebaseErrorEs("entrar con " + name, err));
+}
+function handleSocialAuth(providerId){
+  var name = socialProviderName(providerId);
+  if (state.socialBusy) return;
+  if (!requireFirebase("entrar con " + name)) return;
+  /* Si venía escribiendo su nombre o su @usuario en crear cuenta,
+     se conserva para el paso de terminar el perfil. */
+  var typedName = val("f-name"), typedUser = cleanUsername(val("f-user"));
+  if (typedName) state.socialName = typedName;
+  if (typedUser) state.socialUsername = typedUser;
+  state.socialBusy = true;
+  var buttons = app.querySelectorAll("[data-social-provider]");
+  var submit = document.getElementById("auth-submit");
+  var activeBtn = null, activeLabel = null, activeText = "";
+  buttons.forEach(function(btn){
+    btn.disabled = true;
+    if (btn.dataset.socialProvider === providerId){
+      activeBtn = btn;
+      activeLabel = btn.querySelector("span");
+      if (activeLabel){ activeText = activeLabel.textContent; activeLabel.textContent = "Conectando con " + name + "…"; }
+    }
+  });
+  if (submit) submit.disabled = true;
+  var restore = function(){
+    state.socialBusy = false;
+    buttons.forEach(function(btn){ btn.disabled = false; });
+    if (activeLabel && activeText) activeLabel.textContent = activeText;
+    if (submit) submit.disabled = false;
+  };
+  var provider = makeSocialProvider(providerId);
+  auth.signInWithPopup(provider).then(function(){
+    state.socialBusy = false;
+    /* onAuthStateChanged se encarga: con perfil entra directo y
+       sin perfil pide nombre y @usuario en «Casi listo». */
+  }).catch(function(err){
+    var code = (err && err.code) || "";
+    if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment"){
+      /* Ventana bloqueada: mismo acceso por redirección en esta
+         pestaña; al volver, el arranque recoge el resultado. */
+      try { sessionStorage.setItem("greetings-social-redirect", providerId); } catch(e){}
+      toast("Tu navegador bloqueó la ventana de " + name + ", así que te llevamos a entrar con " + name + " en esta misma pestaña.");
+      auth.signInWithRedirect(provider).catch(function(err2){
+        try { sessionStorage.removeItem("greetings-social-redirect"); } catch(e){}
+        restore();
+        showSocialAuthError(providerId, err2);
+      });
+      return;
+    }
+    restore();
+    showSocialAuthError(providerId, err);
+  });
+}
+
 /* ---------------- Auth UI ---------------- */
 function renderAuth(){
   var mode = state.authMode;
@@ -2234,7 +2438,7 @@ function renderAuth(){
   var form = "";
   if (mode === "register"){
     var noEmail = state.registerNoEmail;
-    form =
+    form = socialAuthHtml() +
       '<div class="field"><label for="f-name">Tu nombre</label><input id="f-name" autocomplete="name" maxlength="50" placeholder="Cómo te verán los demás" /></div>' +
       '<div class="field"><label for="f-user">@usuario</label><input id="f-user" autocomplete="username" maxlength="24" placeholder="ejemplo: emir" /><div class="hint">Solo minúsculas, números, puntos y guiones bajos. De 3 a 24 caracteres y único para ti. Si no vinculas correo, entrarás con este usuario; si vinculas uno, entrarás con tu correo.</div></div>' +
       avatarPresetPickerHtml(
@@ -2255,14 +2459,14 @@ function renderAuth(){
       '<button class="btn-primary" id="auth-submit">Enviar enlace de recuperación</button>' +
       '<div class="auth-switch"><button id="to-login">Volver a iniciar sesión</button></div>';
   } else if (state.loginWithUsername){
-    form =
+    form = socialAuthHtml() +
       '<div class="field"><label for="f-login">@usuario</label><input id="f-login" autocomplete="username" maxlength="24" placeholder="ejemplo: emir" /><div class="hint">Para cuentas sin correo vinculado: entra solo con tu usuario y tu contraseña.</div></div>' +
       '<div class="field"><label for="f-pass">Contraseña</label><input id="f-pass" type="password" autocomplete="current-password" placeholder="Tu contraseña" /></div>' +
       '<button class="btn-primary" id="auth-submit">Entrar</button>' +
       '<div class="auth-switch"><button id="to-email-login">Tengo un correo vinculado, usar correo</button></div>' +
       '<div class="auth-switch">¿Todavía no tienes cuenta? <button id="to-register">Créala aquí</button></div>';
   } else {
-    form =
+    form = socialAuthHtml() +
       '<div class="field"><label for="f-login">Correo o @usuario</label><input id="f-login" autocomplete="username" placeholder="tucorreo@ejemplo.com o tuusuario" /><div class="hint">Si vinculaste un correo, entra con tu correo; si no vinculaste ninguno, entra con tu @usuario.</div></div>' +
       '<div class="field"><label for="f-pass">Contraseña</label><input id="f-pass" type="password" autocomplete="current-password" placeholder="Tu contraseña" /></div>' +
       '<button class="btn-primary" id="auth-submit">Entrar</button>' +
@@ -2298,6 +2502,9 @@ function renderAuth(){
   }
   var submit = document.getElementById("auth-submit");
   submit.addEventListener("click", handleAuthSubmit);
+  app.querySelectorAll("[data-social-provider]").forEach(function(btn){
+    btn.addEventListener("click", function(){ handleSocialAuth(btn.dataset.socialProvider); });
+  });
   app.querySelectorAll("input").forEach(function(inp){
     inp.addEventListener("keydown", function(e){ if (e.key === "Enter") handleAuthSubmit(); });
   });
@@ -2488,16 +2695,48 @@ function claimProfile(uid, name, username, avatar){
     });
   });
 }
+/* @usuario sugerido para quien entra con Apple/Google: el que venía
+   escribiendo, o el del correo (nunca el correo privado de Apple,
+   que es un código), o el de su nombre. Es solo una sugerencia
+   editable; si ya lo tiene otra persona, claimProfile avisa. */
+function suggestedUsernameFor(user){
+  var tidy = function(raw){
+    var u = String(raw || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/\+.*$/, "")
+      .replace(/[^a-z0-9._]+/g, ".")
+      .replace(/\.{2,}/g, ".")
+      .replace(/^[._]+|[._]+$/g, "")
+      .slice(0, 24)
+      .replace(/[._]+$/, "");
+    return validUsername(u) ? u : "";
+  };
+  if (state.socialUsername && validUsername(state.socialUsername)) return state.socialUsername;
+  var email = (user && user.email) || "";
+  if (email && !isInternalEmail(email) && !/@privaterelay\.appleid\.com$/i.test(email)){
+    var fromEmail = tidy(email.split("@")[0]);
+    if (fromEmail) return fromEmail;
+  }
+  return tidy(user && user.displayName);
+}
 function renderFinishProfile(user){
   var chosenAvatar = state.registerAvatar || { presetId: DEFAULT_AVATAR_PRESET.id };
+  var providerIds = ((user && user.providerData) || []).map(function(d){ return d && d.providerId; });
+  var socialId = providerIds.indexOf("apple.com") >= 0 ? "apple.com"
+    : providerIds.indexOf("google.com") >= 0 ? "google.com" : null;
+  var prefillName = state.socialName || (user && user.displayName) || "";
+  var prefillUser = suggestedUsernameFor(user);
+  var subText = socialId
+    ? "Entraste con " + socialProviderName(socialId) + ". Solo falta tu nombre y tu @usuario para terminar de crear tu perfil; la próxima vez entras directo con " + socialProviderName(socialId) + "."
+    : "Tu cuenta existe, pero falta tu nombre y tu @usuario para terminar de crear tu perfil.";
   app.innerHTML =
     '<div class="auth"><div class="auth-inner">' +
       '<div style="text-align:center">' + brandLogoHtml(60) + "</div>" +
       '<h1 style="font-size:28px;margin-top:14px">Casi listo</h1>' +
-      '<p class="sub">Tu cuenta existe, pero falta tu nombre y tu @usuario para terminar de crear tu perfil.</p>' +
+      '<p class="sub">' + esc(subText) + "</p>" +
       '<div class="card">' +
-        '<div class="field"><label for="f-name">Tu nombre</label><input id="f-name" maxlength="50" placeholder="Cómo te verán los demás" /></div>' +
-        '<div class="field"><label for="f-user">@usuario</label><input id="f-user" maxlength="24" placeholder="ejemplo: emir" /><div class="hint">Solo minúsculas, números, puntos y guiones bajos. De 3 a 24 caracteres.</div></div>' +
+        '<div class="field"><label for="f-name">Tu nombre</label><input id="f-name" maxlength="50" placeholder="Cómo te verán los demás" value="' + esc(prefillName) + '" /></div>' +
+        '<div class="field"><label for="f-user">@usuario</label><input id="f-user" maxlength="24" placeholder="ejemplo: emir" value="' + esc(prefillUser) + '" /><div class="hint">Solo minúsculas, números, puntos y guiones bajos. De 3 a 24 caracteres.' + (prefillUser ? " Te dejamos una sugerencia; puedes cambiarla." : "") + "</div></div>" +
         avatarPresetPickerHtml(chosenAvatar.presetId || "", !!chosenAvatar.dataUrl) +
         '<button class="btn-primary" id="finish-submit">Terminar mi perfil</button>' +
         '<div class="auth-switch"><button id="finish-logout">Cerrar sesión</button></div>' +
@@ -2516,7 +2755,7 @@ function renderFinishProfile(user){
     }, AVATAR_LIMIT, "foto de perfil");
   });
   document.getElementById("finish-submit").addEventListener("click", function(){
-    var name = val("f-name"), username = val("f-user").toLowerCase();
+    var name = val("f-name"), username = cleanUsername(val("f-user"));
     if (!name){ toast("No se pudo terminar tu perfil: escribe tu nombre."); return; }
     if (!validUsername(username)){ toast("No se pudo terminar tu perfil: revisa el @usuario (3 a 24 caracteres, minúsculas, números, puntos y guiones bajos)."); return; }
     /* Cuenta sin correo vinculado: el correo interno sigue al @usuario
@@ -2529,6 +2768,7 @@ function renderFinishProfile(user){
     }).then(function(avatar){
       return claimProfile(user.uid, name, username, avatar);
     }).then(function(){
+      state.socialName = null; state.socialUsername = null;
       loadProfileAndStart(user);
     }).catch(function(err){
       if (err && err.code === "username-taken") toast("No se pudo terminar tu perfil: el @usuario @" + username + " ya lo tiene otra persona.");
