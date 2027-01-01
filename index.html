@@ -19,20 +19,7 @@ document.documentElement.dataset.chatBg=(_tp.chatBgDefaultV2&&["normal","pale","
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-title" content="Greetings" />
 <meta name="mobile-web-app-capable" content="yes" />
-<title>Greetings — mensajes, estados y llamadas</title>
-<meta name="description" content="Greetings es una app de mensajería con chats, estados, encuestas, comunidades y llamadas de voz y video." />
-<meta name="robots" content="index, follow" />
-<link rel="canonical" href="https://greetingschat.github.io/saysup/" />
-<link rel="manifest" href="manifest.webmanifest" />
-<meta property="og:type" content="website" />
-<meta property="og:site_name" content="Greetings" />
-<meta property="og:title" content="Greetings — mensajes, estados y llamadas" />
-<meta property="og:description" content="Chats, estados, encuestas, comunidades y llamadas de voz y video en Greetings." />
-<meta property="og:url" content="https://greetingschat.github.io/saysup/" />
-<meta name="twitter:card" content="summary" />
-<meta name="twitter:title" content="Greetings — mensajes, estados y llamadas" />
-<meta name="twitter:description" content="Chats, estados, encuestas, comunidades y llamadas de voz y video en Greetings." />
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Greetings","url":"https://greetingschat.github.io/saysup/","applicationCategory":"CommunicationApplication","operatingSystem":"Web","description":"App de mensajería con chats, estados, encuestas, comunidades y llamadas de voz y video."}</script>
+<title>Greetings</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   /* Paleta tomada del logo: menta del fondo y verde vivo del círculo */
@@ -498,6 +485,7 @@ document.documentElement.dataset.chatBg=(_tp.chatBgDefaultV2&&["normal","pale","
   .drawer .menu-item{padding:14px 12px;border-radius:20px;}
   .drawer .menu-item:active{background:var(--pale);}
   .drawer-foot{margin-top:auto;padding-top:16px;border-top:1px solid var(--line);}
+  .drawer-copyright{margin:14px 8px 2px;text-align:center;color:var(--muted);font-size:12.5px;line-height:1.45;}
   .drawer .menu-item .chev{margin-left:auto;width:18px;height:18px;color:var(--muted);flex:none;}
   .drawer-item-in{animation:drawerItemIn .45s cubic-bezier(.2,.9,.3,1) both;}
   @keyframes drawerItemIn{0%{opacity:0;transform:translateX(-22px)}100%{opacity:1;transform:translateX(0)}}
@@ -2870,10 +2858,175 @@ function claimProfile(uid, name, username, avatar, age){
     }).then(function(pSnap){
       tx.set(uRef, { uid: uid, username: username, createdAt: nowTs() });
       tx.set(db.collection("saysage_users").doc(uid), profile);
-      tx.set(pRef, privateAgeFields(uid, age, pSnap.exists ? pSnap.data() : null));
+      /* La edad siempre viene en el registro normal y en «Danos tu
+         Información»; solo falta cuando la cuenta la crea Greets sin
+         mandar edad, y en ese caso no se inventa ninguna. */
+      if (validAgeNumber(age))
+        tx.set(pRef, privateAgeFields(uid, age, pSnap.exists ? pSnap.data() : null));
     });
   });
 }
+/* ---------------- Cuenta automática de Greets ----------------
+   La cáscara de Greets (la app que reúne reeds, Greetings y dryve)
+   manda {type:"greets:sign-in", name, email, password} por
+   postMessage al crear la cuenta única o al entrar. Si ese correo
+   todavía no tiene cuenta en Firebase (dryve-ab8aa) se crea con el
+   mismo nombre, correo y contraseña y se le arma el perfil igual
+   que en el registro normal (nombre, @usuario derivado del correo
+   o del nombre, foto predeterminada); si la cuenta ya existe se
+   inicia sesión, y si le faltaba el perfil de Greetings (por
+   ejemplo, una cuenta creada antes en dryve) se crea en ese
+   momento. La edad es opcional en el mensaje: si Greets la manda
+   se guarda en el documento privado como en el registro normal;
+   si no la manda no se inventa ninguna. Se responde a la cáscara,
+   en su mismo origen, con {type:"greets:account-result",
+   app:"greetings", ok, status:"created"|"signed-in"|"error",
+   message}. Solo se acepta el mensaje del marco padre (Greets
+   mostrando Greetings dentro de su pantalla) y únicamente desde
+   el origen exacto de Greets en vivo, https://bygreets.github.io,
+   nunca de otra ventana, de otro origen ni de la propia página
+   abierta sola; la respuesta también va solo a ese origen. La
+   contraseña solo se usa para crear la cuenta o entrar: nunca se
+   guarda ni se registra. */
+var GREETS_ORIGIN = "https://bygreets.github.io";
+var greetsSignInBusy = false;
+var greetsSignInPending = null;
+function greetsUsernameBase(name, email){
+  var tidy = function(raw){
+    var u = String(raw || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/\+.*$/, "")
+      .replace(/[^a-z0-9._]+/g, ".")
+      .replace(/\.{2,}/g, ".")
+      .replace(/^[._]+|[._]+$/g, "")
+      .slice(0, 24)
+      .replace(/[._]+$/, "");
+    return validUsername(u) ? u : "";
+  };
+  return tidy(String(email || "").split("@")[0]) || tidy(name) || "usuario";
+}
+/* Reclama el perfil con el @usuario derivado; si otra persona ya lo
+   tiene, prueba con un número al final, como haría al registrarse. */
+function greetsClaimProfile(uid, name, base, avatar, age, attempt){
+  var suffix = attempt === 0 ? "" : attempt <= 8 ? String(attempt + 1)
+    : String(1000 + Math.floor(Math.random() * 9000));
+  var stem = base.slice(0, 24 - suffix.length).replace(/[._]+$/, "");
+  var username = stem + suffix;
+  if (!validUsername(username)) username = ("usuario" + suffix).slice(0, 24);
+  return claimProfile(uid, name, username, avatar, age).catch(function(err){
+    if (err && err.code === "username-taken" && attempt < 12)
+      return greetsClaimProfile(uid, name, base, avatar, age, attempt + 1);
+    throw err;
+  });
+}
+/* Deja el perfil de Greetings listo y dice si lo tuvo que crear.
+   Con perfil ya creado no se toca nada, salvo guardar la edad si
+   Greets la mandó y todavía no estaba guardada. */
+function greetsEnsureProfile(user, name, email, age){
+  return db.collection("saysage_users").doc(user.uid).get().then(function(snap){
+    if (snap.exists){
+      if (!age) return false;
+      return fetchPrivateAge(user.uid).then(function(existingAge){
+        if (existingAge) return false;
+        return savePrivateAge(user.uid, age).then(function(){ return false; });
+      }).catch(function(){ return false; });
+    }
+    return resolveChosenAvatar(null).then(function(avatar){
+      return greetsClaimProfile(user.uid, name,
+        greetsUsernameBase(name, email), avatar, age, 0);
+    }).then(function(){ return true; });
+  });
+}
+function handleGreetsSignIn(event){
+  var data = (event && event.data) || {};
+  if (data.type !== "greets:sign-in") return;
+  /* Solo el marco padre (Greets), y solo desde su origen exacto
+     en vivo, puede pedir la cuenta única. */
+  if (window.parent === window || event.source !== window.parent) return;
+  if (event.origin !== GREETS_ORIGIN) return;
+  if (greetsSignInBusy){ greetsSignInPending = event; return; }
+  greetsSignInBusy = true;
+  var password = typeof data.password === "string" ? data.password : "";
+  var finish = function(ok, status, message){
+    password = "";
+    try {
+      if (event.source) event.source.postMessage({
+        type: "greets:account-result", app: "greetings",
+        ok: ok, status: status, message: message
+      }, GREETS_ORIGIN);
+    } catch(e){}
+    greetsSignInBusy = false;
+    if (greetsSignInPending){
+      var next = greetsSignInPending;
+      greetsSignInPending = null;
+      handleGreetsSignIn(next);
+    }
+  };
+  var email = String(data.email || "").trim();
+  var name = String(data.name || "").trim().slice(0, 50) ||
+    email.split("@")[0].slice(0, 50);
+  var age = parseAgeInput(data.age == null ? "" : String(data.age)).age;
+  if (!firebaseReady || !auth || !db){
+    finish(false, "error",
+      "No se pudo crear o iniciar sesión en Greetings: no hay conexión con Firebase en este momento.");
+    return;
+  }
+  if (!looksLikeEmail(email) || isInternalEmail(email)){
+    finish(false, "error",
+      "No se pudo crear o iniciar sesión en Greetings: el correo de Greets no se ve válido.");
+    return;
+  }
+  if (!password){
+    finish(false, "error",
+      "No se pudo crear o iniciar sesión en Greetings: falta la contraseña de Greets.");
+    return;
+  }
+  /* Por si el perfil tarda en armarse y se ve «Danos tu
+     Información», que ya venga con el nombre y el @usuario de Greets. */
+  state.socialName = name;
+  state.socialUsername = greetsUsernameBase(name, email);
+  if (age) state.pendingAge = age;
+  var createdAuth = false;
+  var authPromise;
+  if (auth.currentUser &&
+      String(auth.currentUser.email || "").toLowerCase() === email.toLowerCase()){
+    authPromise = Promise.resolve(auth.currentUser);
+  } else {
+    authPromise = auth.createUserWithEmailAndPassword(email, password)
+      .then(function(cred){ createdAuth = true; return cred.user; })
+      .catch(function(err){
+        if (err && err.code === "auth/email-already-in-use")
+          return auth.signInWithEmailAndPassword(email, password)
+            .then(function(cred){ return cred.user; });
+        throw err;
+      });
+  }
+  authPromise.then(function(user){
+    return greetsEnsureProfile(user, name, email, age)
+      .then(function(profileCreated){
+        if (auth.currentUser && auth.currentUser.uid === user.uid)
+          loadProfileAndStart(user);
+        var created = createdAuth || profileCreated;
+        finish(true, created ? "created" : "signed-in", created
+          ? "Cuenta de Greetings creada con tu cuenta de Greets."
+          : "Sesión iniciada en Greetings con tu cuenta de Greets.");
+      });
+  }).catch(function(err){
+    var message;
+    if (err && err.code === "username-taken")
+      message = "No se pudo crear tu perfil de Greetings: el @usuario derivado de tu cuenta de Greets ya está en uso.";
+    else if (err && (err.code === "auth/wrong-password" ||
+        err.code === "auth/invalid-credential"))
+      message = "Ya existe una cuenta con ese correo, pero la contraseña de Greets no coincide con la de Greetings.";
+    else
+      message = firebaseErrorEs(createdAuth
+        ? "crear tu perfil de Greetings"
+        : "crear o iniciar sesión en Greetings", err);
+    finish(false, "error", message);
+  });
+}
+window.addEventListener("message", handleGreetsSignIn);
+
 /* Perfil ya creado al que solo le falta la edad (Google): se
    actualizan nombre, @usuario y edad sin tocar foto ni privacidad.
    Si cambia el @usuario se reclama el nuevo en la misma transacción;
@@ -3484,6 +3637,7 @@ function openAppMenu(){
         item("am-logout", "logout", state.preview ? "Salir de la vista previa" : "Cerrar sesión",
           state.preview ? "Volver a la pantalla de entrada" : "Salir de tu cuenta en este dispositivo", "danger") +
       "</div>" +
+      '<p class="drawer-copyright">Greetings © 2026 · Todos los derechos reservados</p>' +
     "</aside>";
   app.appendChild(back);
   var drawer = back.querySelector(".drawer");
